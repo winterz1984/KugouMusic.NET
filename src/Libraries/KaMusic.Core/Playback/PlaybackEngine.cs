@@ -2493,11 +2493,33 @@ public sealed class PlaybackEngine : IDisposable
                 return;
 
             using var scope = new TrackChangeScope(this);
-            if (!IsPersonalFmActive && _queue.IsRepeatOneMode)
-                await PlayEntryAsync(_currentEntry, preservePersonalFm: false, triggerSource: PlaybackTriggerSource.AutoAdvance)
-                    .ConfigureAwait(CaptureContext);
-            else
-                await PlayNextAsync(PlaybackTriggerSource.AutoAdvance).ConfigureAwait(CaptureContext);
+            var previousEntryId = _currentEntry?.Id;
+            var repeatCurrent = !IsPersonalFmActive && _queue.IsRepeatOneMode;
+            var started = repeatCurrent
+                ? await PlayEntryAsync(_currentEntry, preservePersonalFm: false, triggerSource: PlaybackTriggerSource.AutoAdvance)
+                    .ConfigureAwait(CaptureContext)
+                : await PlayNextAsync(PlaybackTriggerSource.AutoAdvance).ConfigureAwait(CaptureContext);
+
+            // A natural-end callback can race the audio output's teardown. The queue/current
+            // entry may already have advanced even though the first output start was rejected.
+            // Retry that selected entry once, without changing the queue or skipping another song.
+            var retryEntry = _currentEntry;
+            var selectedNextEntry = retryEntry != null &&
+                                    (repeatCurrent || retryEntry.Id != previousEntryId);
+            if (!started && selectedNextEntry && !_isPlaying && !_player.IsPlaying)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(250)).ConfigureAwait(CaptureContext);
+                if (retryEntry.Id == _currentEntry?.Id && !_isPlaying && !_player.IsPlaying &&
+                    Volatile.Read(ref _disposeState) == 0)
+                {
+                    _logger.LogWarning("自动切歌后首次启动未成功，重试当前曲目一次: {TrackName}", retryEntry.Track.Name);
+                    await PlayEntryAsync(
+                            retryEntry,
+                            preservePersonalFm: IsPersonalFmActive,
+                            triggerSource: PlaybackTriggerSource.AutoAdvance)
+                        .ConfigureAwait(CaptureContext);
+                }
+            }
         });
     }
 
